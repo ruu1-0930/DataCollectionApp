@@ -9,6 +9,11 @@ from models.models import DeviceTransformedData
 from services import data_export as exports
 
 
+@pytest.fixture(autouse=True)
+def enable_backup_for_inventory_contract_tests(monkeypatch):
+    monkeypatch.setenv('SARCOGAIT_COMPLETE_BACKUP_ENABLED', 'true')
+
+
 def request(patient, records):
     return dict(schema_version=1, request_id=str(uuid4()), patient_id=patient, scope='records',
                 record_ids=records, mode='backup', contents=['profiles','raw','analysis','agent'])

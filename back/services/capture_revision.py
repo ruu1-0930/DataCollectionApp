@@ -48,6 +48,52 @@ class CaptureRevisionService:
                 require_patient_scope(account, owner_id=owner, capability='snapshot.execute')
         except AccessError:
             raise SessionResolutionError('forbidden') from None
+        links, rows, fingerprint, evidence, manifest = self._source(cap)
+        key = 'C:' + capture_id
+        latest = self._latest_revision(cap)
+        if self._matches(latest, manifest):
+            return CaptureRevisionResult(latest, fingerprint, evidence)
+        revision = GaitSessionRevision(
+            id=str(uuid4()), patient_id=patient_id, device_id=cap.device_id, session_key=key,
+            revision=latest.revision + 1 if latest else 1, state='closed_by_capture_stop',
+            ordered_row_ids_canonical=canonical_json_bytes([r.id for r in rows]).decode(),
+            first_row_id=rows[0].id, last_row_id=rows[-1].id, row_count=len(rows),
+            last_accepted_row_id=max(rows, key=lambda r: (r.uploaded_at, r.id)).id,
+            event_start_at=links[0].mobile_received_at, event_end_at=links[-1].mobile_received_at,
+            ingest_start_at=min(r.uploaded_at for r in rows), ingest_end_at=max(r.uploaded_at for r in rows),
+            closure_policy_version=evidence.policy_version, closure_evidence_canonical=manifest,
+            closed_at=cap.server_stopped_at)
+        session.add(revision)
+        session.flush()
+        if latest and latest.state == 'closed_by_capture_stop':
+            latest.state, latest.superseded_by_revision_id = 'superseded', revision.id
+        return CaptureRevisionResult(revision, fingerprint, evidence)
+
+    def read_current_closed_revision(self, capture):
+        """Check an authorized capture under the caller's patient lock without recording a revision."""
+        latest = self._latest_revision(capture)
+        if latest is None or latest.state != 'closed_by_capture_stop':
+            return None
+        try:
+            _links, rows, fingerprint, evidence, manifest = self._source(capture)
+        except SessionResolutionError:
+            return None
+        if self._matches(latest, manifest) and json.loads(latest.ordered_row_ids_canonical) == [r.id for r in rows]:
+            return CaptureRevisionResult(latest, fingerprint, evidence)
+        return None
+
+    def _latest_revision(self, cap):
+        return self.session.query(GaitSessionRevision).filter_by(
+            patient_id=cap.patient_id, session_key='C:' + cap.capture_id,
+        ).order_by(GaitSessionRevision.revision.desc()).first()
+
+    @staticmethod
+    def _matches(revision, manifest):
+        return (revision is not None and revision.state == 'closed_by_capture_stop'
+                and revision.closure_evidence_canonical == manifest)
+
+    def _source(self, cap):
+        session, capture_id, patient_id = self.session, cap.capture_id, cap.patient_id
         if cap.metadata_schema_version != 1:
             raise SessionResolutionError('snapshot_unavailable')
         if cap.server_stopped_at is None:
@@ -83,25 +129,7 @@ class CaptureRevisionService:
                        'registration_hash': cap.registration_hash},
             'frames': [[left, right, time_string(at)] for left, right, at in links],
         }).decode()
-        latest = session.query(GaitSessionRevision).filter_by(patient_id=patient_id, session_key=key).order_by(
-            GaitSessionRevision.revision.desc()).first()
-        if latest and latest.state == 'closed_by_capture_stop' and latest.closure_evidence_canonical == manifest:
-            return CaptureRevisionResult(latest, fingerprint, evidence)
-        revision = GaitSessionRevision(
-            id=str(uuid4()), patient_id=patient_id, device_id=cap.device_id, session_key=key,
-            revision=latest.revision + 1 if latest else 1, state='closed_by_capture_stop',
-            ordered_row_ids_canonical=canonical_json_bytes([r.id for r in rows]).decode(),
-            first_row_id=rows[0].id, last_row_id=rows[-1].id, row_count=len(rows),
-            last_accepted_row_id=max(rows, key=lambda r: (r.uploaded_at, r.id)).id,
-            event_start_at=links[0].mobile_received_at, event_end_at=links[-1].mobile_received_at,
-            ingest_start_at=min(r.uploaded_at for r in rows), ingest_end_at=max(r.uploaded_at for r in rows),
-            closure_policy_version=evidence.policy_version, closure_evidence_canonical=manifest,
-            closed_at=cap.server_stopped_at)
-        session.add(revision)
-        session.flush()
-        if latest and latest.state == 'closed_by_capture_stop':
-            latest.state, latest.superseded_by_revision_id = 'superseded', revision.id
-        return CaptureRevisionResult(revision, fingerprint, evidence)
+        return links, rows, fingerprint, evidence, manifest
 
 
 def capture_frames(rows, frames_manifest):

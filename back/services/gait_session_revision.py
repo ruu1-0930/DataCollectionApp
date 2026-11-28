@@ -13,6 +13,7 @@ from config import db
 from models.models import CollectionInsoleFrame, CollectionSession, DeviceRawData, GaitSessionRevision
 from sqlalchemy import or_
 from services.canonical_json import canonical_json_bytes, sha256_hex
+from services.collection_slices import raw_has_capture
 
 
 _SESSION_GAP_SECONDS = 30
@@ -168,11 +169,7 @@ class GaitSessionRevisionService:
             session_id=session_id,
             rows=source_rows,
         )
-        latest = (
-            self.session.query(GaitSessionRevision).filter_by(patient_id=patient_id, session_key=session_id)
-            .order_by(GaitSessionRevision.revision.desc())
-            .first()
-        )
+        latest = self._latest_revision(patient_id, session_id)
         if latest is not None and latest.device_id != device_id:
             raise SessionResolutionError("scope_mismatch")
         if latest is not None and latest.state == "closed_by_inactivity":
@@ -226,6 +223,36 @@ class GaitSessionRevisionService:
             latest.superseded_by_revision_id = revision.id
             self.session.flush()
         return GaitSessionRevisionResult(revision, fingerprint, evidence)
+
+    def read_current_closed_revision(self, *, patient_id, session_id, owner_id):
+        """Match a closed gap-v1 revision to the exact authorized legacy record without changes."""
+        start = parse_session_start(patient_id, session_id)
+        if start is None:
+            return None
+        latest = self._latest_revision(patient_id, session_id)
+        if latest is None or latest.state != 'closed_by_inactivity':
+            return None
+        try:
+            rows, device_id, end, _next_row = self._resolve_source_scope(patient_id, start)
+        except SessionResolutionError:
+            return None
+        if (latest.device_id != device_id or latest.event_start_at != start or latest.event_end_at != end
+                or self._row_ids(latest) != [r.id for r in rows]):
+            return None
+        if any(r.foot not in {'L', 'R'} or (owner_id is not None and r.clinician_id != owner_id) for r in rows):
+            return None
+        captured = self.session.query(DeviceRawData.id).filter(
+            DeviceRawData.patient_id == patient_id, DeviceRawData.collected_at.between(start, end),
+            raw_has_capture()).first()
+        if captured is not None:
+            return None
+        fingerprint = raw_rows_fingerprint(patient_id=patient_id, device_id=device_id, session_id=session_id, rows=rows)
+        return GaitSessionRevisionResult(latest, fingerprint, self._stored_closure_evidence(latest))
+
+    def _latest_revision(self, patient_id, session_id):
+        return self.session.query(GaitSessionRevision).filter_by(
+            patient_id=patient_id, session_key=session_id,
+        ).order_by(GaitSessionRevision.revision.desc()).first()
 
     def _resolve_source_scope(self, patient_id, start):
         prior = (

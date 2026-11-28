@@ -11,8 +11,8 @@ from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
 from auth import decode_token
 from access import AccessError, load_account_context, require_capability
-from services.analysis_snapshot import AnalysisSnapshotService, PublicationClaimRequest
-from services.snapshot_contracts import _validator, DERIVATION_ANALYZER_SET_VERSION
+from services.analysis_snapshot import AnalysisSnapshotService, CORRECTED_LEGACY_SNAPSHOT_VERSIONS, PublicationClaimRequest
+from services.snapshot_contracts import _validator
 from services.snapshot_repository import SnapshotError, SnapshotVersions
 
 
@@ -129,9 +129,7 @@ def _service():
     if factory is not None:
         return factory()
     version = current_app.config['GAIT_SNAPSHOT_SCHEMA_VERSION']
-    versions = SnapshotVersions() if version == '1' else SnapshotVersions(
-        snapshot_schema_version='2', projection_schema_version='2',
-        analyzer_set_version=DERIVATION_ANALYZER_SET_VERSION)
+    versions = SnapshotVersions() if version == '1' else CORRECTED_LEGACY_SNAPSHOT_VERSIONS
     return AnalysisSnapshotService(versions=versions)
 
 

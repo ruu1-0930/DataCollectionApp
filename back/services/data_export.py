@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 
+from flask import current_app
 from jsonschema import Draft202012Validator
 from sqlalchemy import func, or_
 from sqlalchemy.dialects import mysql
@@ -16,6 +17,8 @@ from config import db
 from models.models import (Patient, PatientPII, Clinician, CollectionSession, CollectionGpsRaw,
     CollectionRadarRaw, CollectionRadarTarget, AnalysisSnapshot, GaitSessionRevision,
     SnapshotPublicationClaim, DeviceRawData, DeviceTransformedData, CollectionInsoleFrame)
+from services.analysis_snapshot import CAPTURE_SNAPSHOT_VERSIONS, CORRECTED_LEGACY_SNAPSHOT_VERSIONS
+from services.capture_revision import CaptureRevisionService
 from services.collection_ingest import write_transaction, identifier
 from services.collection_records import (_source, _LegacySource, _legacy_sources, _record_metadata,
     _capture_cutoff, _capture_frame_rows, _legacy_frame_rows, _legacy_after, _id_after,
@@ -23,6 +26,8 @@ from services.collection_records import (_source, _LegacySource, _legacy_sources
 from services.collection_verification import verification_for_capture
 from services.canonical_json import canonical_json_bytes
 from services.data_management_scope import assert_clinical_scope
+from services.gait_session_revision import GaitSessionRevisionService
+from services.export_policy import require_export_mode
 
 PAGE = 4 * 1024 * 1024
 KINDS = {'profiles': {'patients','collections'}, 'raw': {'frames','gps','radar','targets'},
@@ -244,6 +249,7 @@ def create_export_inventory(actor, selection):
     if not _request_schema().is_valid(selection):
         raise AccessError(400, 'invalid_request')
     identifier(selection['request_id'])
+    require_export_mode(selection['mode'])
     with write_transaction() as session:
         patient, owner = _patient(session, actor.clinician_id, selection['patient_id'])
         now = datetime.utcnow()
@@ -275,7 +281,7 @@ def assert_no_export(session, patient_id):
         raise AccessError(409, 'export_in_progress')
 
 
-def _authorized(session, actor_id, export_id, *, batch_child=True):
+def _authorized(session, actor_id, export_id, *, batch_child=True, allow_backup_cleanup=False):
     identifier(export_id)
     row = session.get(ExportInventory, export_id)
     if row is None or row.actor_id != actor_id:
@@ -296,6 +302,8 @@ def _authorized(session, actor_id, export_id, *, batch_child=True):
             raise AccessError(410, 'export_expired')
     if row.expires_at <= now:
         raise AccessError(410, 'export_expired')
+    if not allow_backup_cleanup:
+        require_export_mode(json.loads(row.request_json)['mode'])
     return row, patient, owner
 
 
@@ -321,7 +329,8 @@ def finish_export(actor, export_id, state):
     if state not in ('ready', 'failed'):
         raise AccessError(400, 'invalid_request')
     with write_transaction() as session:
-        row, patient, owner = _authorized(session, actor.clinician_id, export_id, batch_child=False)
+        row, patient, owner = _authorized(session, actor.clinician_id, export_id, batch_child=False,
+                                          allow_backup_cleanup=state == 'failed')
         _finish(session, row, patient, owner, state)
         return _dto(row)
 
@@ -336,12 +345,51 @@ def _finish(session, row, patient, owner, state):
     row.state = state
 
 
+def _is_current_snapshot(session, patient, owner, records, revisions, session_id, snap, payload):
+    is_capture = session_id.startswith('C:')
+    record_id = session_id.removeprefix('C:')
+    record = records.get(record_id)
+    if not record:
+        return False
+    if is_capture:
+        versions = CAPTURE_SNAPSHOT_VERSIONS
+        if record['test_type'] != 'walk_10m_usual' or record['upload_state'] != 'verified':
+            return False
+    else:
+        versions = CORRECTED_LEGACY_SNAPSHOT_VERSIONS
+        if (not session_id.startswith('P')
+                or current_app.config['GAIT_SNAPSHOT_SCHEMA_VERSION'] != versions.snapshot_schema_version):
+            return False
+    if (snap.state != 'published' or snap.snapshot_schema_version != versions.snapshot_schema_version
+            or snap.analyzer_set_version != versions.analyzer_set_version
+            or snap.threshold_profile_version != versions.threshold_profile_version):
+        return False
+    if record_id not in revisions:
+        if is_capture:
+            capture = _source(session, patient.id, owner, record_id)
+            revisions[record_id] = CaptureRevisionService(session).read_current_closed_revision(capture)
+        else:
+            revisions[record_id] = GaitSessionRevisionService(session=session).read_current_closed_revision(
+                patient_id=patient.id, session_id=session_id, owner_id=owner)
+    current = revisions[record_id]
+    if (current is None or snap.session_revision_id != current.revision.id
+            or snap.raw_data_fingerprint != current.raw_data_fingerprint
+            or payload.get('schema_version') != versions.snapshot_schema_version
+            or payload.get('session_id') != session_id
+            or payload.get('session_revision_id') != current.revision.id
+            or payload.get('session', {}).get('raw_data_fingerprint') != current.raw_data_fingerprint):
+        return False
+    return (not is_capture or payload.get('source') == dict(kind='capture', capture_id=record_id,
+                test_type='walk_10m_usual', registration_hash=current.closure_evidence.registration_hash))
+
+
 def _rows(session, kind, patient, owner, inventory, record_id, after):
     if kind == 'patients':
         if not after:
             yield 1, _profile(session, patient)
         return
     if kind == 'snapshots':
+        revisions = {}
         for idx, meta in enumerate(inventory['snapshots'], 1):
             if idx > (after or 0):
                 snap = session.get(AnalysisSnapshot, meta['id'])
@@ -350,7 +398,9 @@ def _rows(session, kind, patient, owner, inventory, record_id, after):
                 recorded_hash = payload.pop('content_hash', None)
                 if recorded_hash != meta['content_hash'] or sha256(canonical_json_bytes(payload)).hexdigest() != recorded_hash:
                     raise AccessError(409, 'snapshot_hash_mismatch')
-                yield idx, {**data, 'session_id': meta['session_id']}
+                is_current = _is_current_snapshot(
+                    session, patient, owner, inventory['records'], revisions, meta['session_id'], snap, payload)
+                yield idx, {**data, 'session_id': meta['session_id'], 'is_current_for_record': is_current}
         return
     if record_id not in inventory['records']:
         raise AccessError(403, 'scope_mismatch')

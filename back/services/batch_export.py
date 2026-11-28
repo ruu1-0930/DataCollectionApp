@@ -14,6 +14,7 @@ from services import data_export as single
 from services.collection_ingest import exact, identifier, write_transaction
 from services.collection_records import _when
 from services.data_export import ExportBatch, ExportBatchGrant, ExportBatchMember, ExportGrant, ExportInventory
+from services.export_policy import require_export_mode, restrict_to_enabled_modes
 
 MAX_PATIENTS = 64
 MAX_INVENTORY_BYTES = 16 * 1024 * 1024
@@ -113,7 +114,7 @@ def _receipt(session, row, now):
     return _batch_dto(row, _child_summaries(session, [row.id]), now)
 
 
-def _authorized(session, actor_id, key):
+def _authorized(session, actor_id, key, *, allow_backup_cleanup=False):
     identifier(key)
     row = session.get(ExportBatch, key)
     if row is None or row.actor_id != actor_id or row.state == 'revoked':
@@ -128,6 +129,8 @@ def _authorized(session, actor_id, key):
     if any(patients[member.patient_id][0].clinician_id != member.owner_id for member in members):
         raise AccessError(409, 'export_scope_changed')
     members = _members(session, key).populate_existing().all()
+    if not allow_backup_cleanup:
+        require_export_mode(json.loads(row.request_json)['mode'])
     return row, members, patients
 
 
@@ -157,6 +160,7 @@ def _compact_expired():
 
 def create(actor, selection):
     _selection(selection)
+    require_export_mode(selection['mode'])
     _compact_expired()
     key = selection['request_id']
     try:
@@ -224,8 +228,9 @@ def list_batches(actor, limit, offset):
         if current.role != 'admin':
             unavailable = unavailable.union(session.query(ExportBatchMember.batch_id)
                                             .filter(ExportBatchMember.owner_id != current.clinician_id))
-        rows = (session.query(ExportBatch).filter(ExportBatch.actor_id == current.clinician_id,
+        query = session.query(ExportBatch).filter(ExportBatch.actor_id == current.clinician_id,
                 ExportBatch.state != 'revoked', ~ExportBatch.id.in_(unavailable.statement))
+        rows = (restrict_to_enabled_modes(query, ExportBatch.request_json)
                 .order_by(ExportBatch.created_at.desc(), ExportBatch.id.desc())
                 .offset(offset).limit(limit + 1).all())
         selected = rows[:limit]
@@ -271,7 +276,7 @@ def finish_member(actor, key, export_id, attempt, state, error_code):
             or state not in ('ready', 'failed', 'building')):
         raise AccessError(400, 'invalid_request')
     with write_transaction() as session:
-        row, members, patients = _authorized(session, actor.clinician_id, key)
+        row, members, patients = _authorized(session, actor.clinician_id, key, allow_backup_cleanup=state == 'failed')
         now = _now()
         _live(row, now)
         member = next((member for member in members if member.export_id == export_id), None)
@@ -298,7 +303,7 @@ def finish(actor, key, attempt, state):
     if state not in ('ready', 'failed'):
         raise AccessError(400, 'invalid_request')
     with write_transaction() as session:
-        row, members, patients = _authorized(session, actor.clinician_id, key)
+        row, members, patients = _authorized(session, actor.clinician_id, key, allow_backup_cleanup=state == 'failed')
         now = _now()
         _live(row, now)
         if row.attempt != attempt or row.state not in ('building', state):

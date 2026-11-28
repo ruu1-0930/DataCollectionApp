@@ -15,6 +15,14 @@ from services.snapshot_pipeline import SnapshotPipeline
 from services.snapshot_repository import AnalysisSnapshotRepository, SnapshotError, SnapshotIdentity, SnapshotVersions
 
 
+CAPTURE_SNAPSHOT_VERSIONS = SnapshotVersions(
+    snapshot_schema_version='3', projection_schema_version='3', analyzer_set_version=DERIVATION_ANALYZER_SET_VERSION,
+)
+CORRECTED_LEGACY_SNAPSHOT_VERSIONS = SnapshotVersions(
+    snapshot_schema_version='2', projection_schema_version='2', analyzer_set_version=DERIVATION_ANALYZER_SET_VERSION,
+)
+
+
 def _safe_boundary(method):
     @wraps(method)
     def wrapped(*args, **kwargs):
@@ -151,9 +159,7 @@ class AnalysisSnapshotService:
 
     @_safe_boundary
     def ensure_capture(self, *, actor_id, patient_id, capture_id) -> EnsureSnapshotResult:
-        versions = SnapshotVersions(snapshot_schema_version='3', projection_schema_version='3',
-                                    analyzer_set_version=DERIVATION_ANALYZER_SET_VERSION)
-        producer = AnalysisSnapshotService(repository=self.repository, versions=versions, clock=self.clock)
+        producer = AnalysisSnapshotService(repository=self.repository, versions=CAPTURE_SNAPSHOT_VERSIONS, clock=self.clock)
         return producer._ensure(actor_id, patient_id, 'C:' + _uuid(capture_id))
 
     def _ensure(self, actor_id, patient_id, session_id):
