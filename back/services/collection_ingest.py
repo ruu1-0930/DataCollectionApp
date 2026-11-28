@@ -348,6 +348,7 @@ def ingest_batch(actor_id, capture_id, payload):
 
 
 def stop_capture(actor_id, capture_id, payload, *, version=None):
+    from flask import current_app
     from services.collection_verification import verification_for_capture
 
     version = _request_version(payload, version)
@@ -377,8 +378,14 @@ def stop_capture(actor_id, capture_id, payload, *, version=None):
             capture.server_stopped_at = server_now()
         if version == 1:
             return _capture_dto(capture)
+        first_declaration = capture.final_counts_json is None
         capture.final_counts_json = declared_counts
         verification = verification_for_capture(session, capture, observed_at=capture.server_stopped_at)
         if capture.finalization_state is None:
             capture.finalization_state = verification['upload_state']
+        if (current_app.config['CAPTURE_AUTOSNAPSHOT_ENABLED'] and first_declaration
+                and capture.test_type == 'walk_10m_usual' and verification['upload_state'] == 'verified'
+                and verification['received_counts']['insole'] > 0):
+            from models.models import CaptureSnapshotJob
+            session.add(CaptureSnapshotJob(capture_id=capture.capture_id, state='pending', available_at=server_now()))
         return dict(_capture_dto(capture), verification=verification)

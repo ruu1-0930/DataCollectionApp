@@ -58,6 +58,7 @@ _RESULTS = {
     "running", "succeeded", "failed", "ok", "reused", "snapshot_building",
     "snapshot_unavailable", "publication_failed", "snapshot_superseded",
     "session_superseded", "stale_snapshot", "claim_conflict",
+    "automatic_job_expired", "export_in_progress",
 }
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _HASH = re.compile(r"^[0-9a-f]{64}$")

@@ -238,6 +238,22 @@ def _dto(row):
                 expires_at=_when(row.expires_at), state=row.state)
 
 
+def _freeze_inventory(session, patient, owner, selection):
+    inventory = _inspect(session, patient, owner, selection)
+    if (current_app.config['CAPTURE_AUTOSNAPSHOT_ENABLED']
+            and {'analysis', 'agent'}.intersection(selection['contents'])):
+        from models.models import CaptureSnapshotJob
+
+        # The caller holds the patient lock used to enroll and publish automatic snapshots.
+        # Wait before freezing a package that would be invalidated by this publication.
+        record_ids = list(inventory['records'])
+        pending = session.query(CaptureSnapshotJob.capture_id).filter_by(state='pending')
+        for start in range(0, len(record_ids), 500):
+            if pending.filter(CaptureSnapshotJob.capture_id.in_(record_ids[start:start + 500])).first():
+                raise AccessError(409, 'export_snapshot_pending')
+    return inventory
+
+
 def _inventory_row(actor_id, patient, selection, inventory, now):
     return ExportInventory(id=selection['request_id'], actor_id=actor_id, patient_id=patient.id,
         request_json=encoded(selection).decode(), inventory_json=encoded(inventory).decode(),
@@ -265,7 +281,7 @@ def create_export_inventory(actor, selection):
             if existing.actor_id != actor.clinician_id or json.loads(existing.request_json) != selection:
                 raise AccessError(409, 'request_conflict')
             return _dto(existing)
-        inventory = _inspect(session, patient, owner, selection)
+        inventory = _freeze_inventory(session, patient, owner, selection)
         row = _inventory_row(actor.clinician_id, patient, selection, inventory, now)
         session.add(row)
         return _dto(row)

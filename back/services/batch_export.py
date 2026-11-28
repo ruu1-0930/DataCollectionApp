@@ -185,7 +185,7 @@ def create(actor, selection):
             children, bindings, size = [], [], 0
             for patient, owner in patients.values():
                 request = _child_request(selection, str(uuid4()), patient.id)
-                inventory = single._inspect(session, patient, owner, request)
+                inventory = single._freeze_inventory(session, patient, owner, request)
                 child = single._inventory_row(current.clinician_id, patient, request, inventory, now)
                 size += len(child.inventory_json.encode())
                 if size > MAX_INVENTORY_BYTES:

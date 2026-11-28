@@ -39,6 +39,8 @@ def create_app(test_config=None):
 
     app.config.setdefault('GAIT_SNAPSHOT_SCHEMA_VERSION',
                           os.environ.get('GAIT_SNAPSHOT_SCHEMA_VERSION', '1') if test_config is None else '1')
+    app.config.setdefault('CAPTURE_AUTOSNAPSHOT_ENABLED',
+                          test_config is None and os.getenv('SARCOGAIT_CAPTURE_AUTOSNAPSHOT_ENABLED', '').strip().lower() == 'true')
     if app.config['GAIT_SNAPSHOT_SCHEMA_VERSION'] not in ('1', '2'):
         raise ValueError('unsupported_snapshot_schema_configuration')
     app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
@@ -55,6 +57,12 @@ def create_app(test_config=None):
     app.static_folder = UPLOAD_FOLDER
 
     db.init_app(app)
+    if app.config['CAPTURE_AUTOSNAPSHOT_ENABLED']:
+        from sqlalchemy import inspect
+
+        with app.app_context():
+            if not inspect(db.engine).has_table('capture_snapshot_job'):
+                raise RuntimeError('capture_autosnapshot_requires_migration_015')
     CORS(app)
 
     # 蓝图在 create_app 内注册，避免循环 import
@@ -106,6 +114,8 @@ def create_app(test_config=None):
     app.register_blueprint(workbench_bp)
     from account_cli import register_account_cli
     register_account_cli(app)
+    from services.capture_snapshot_jobs import register_capture_snapshot_cli
+    register_capture_snapshot_cli(app)
 
     return app
 

@@ -6,7 +6,7 @@ from functools import wraps
 import re
 from uuid import UUID, uuid4
 
-from models.models import AnalysisSnapshot, GaitSessionRevision, SnapshotBuildAttempt, SnapshotPublicationClaim
+from models.models import AnalysisSnapshot, CollectionSession, GaitSessionRevision, SnapshotBuildAttempt, SnapshotPublicationClaim
 from services.capture_revision import CaptureRevisionService
 from services.clinical_audit import utc_naive, utc_text, write_audit
 from services.gait_session_revision import GaitSessionRevisionService, SessionResolutionError
@@ -158,16 +158,43 @@ class AnalysisSnapshotService:
         return self._ensure(actor_id, patient_id, session_id)
 
     @_safe_boundary
-    def ensure_capture(self, *, actor_id, patient_id, capture_id) -> EnsureSnapshotResult:
+    def ensure_capture(self, *, actor_id, patient_id, capture_id, automatic_lease=None) -> EnsureSnapshotResult:
+        capture_id = _uuid(capture_id)
+        if automatic_lease is not None and automatic_lease.capture_id != capture_id:
+            raise SnapshotError('invalid_request')
         producer = AnalysisSnapshotService(repository=self.repository, versions=CAPTURE_SNAPSHOT_VERSIONS, clock=self.clock)
-        return producer._ensure(actor_id, patient_id, 'C:' + _uuid(capture_id))
+        return producer._ensure(actor_id, patient_id, 'C:' + capture_id, automatic_lease=automatic_lease)
 
-    def _ensure(self, actor_id, patient_id, session_id):
+    def _retire_job_attempt(self, repo, actor_id, patient_id, job):
+        previous = repo.session.get(SnapshotBuildAttempt, job.build_attempt_id) if job.build_attempt_id else None
+        if previous is not None and previous.state == 'running':
+            self._finish_failed(repo, actor_id, patient_id, previous.id, previous.trace_id, 'automatic_job_expired')
+
+    @_safe_boundary
+    def retire_denied_automatic_attempt(self, *, actor_id, patient_id, automatic_lease):
+        from services.capture_snapshot_jobs import require_lease
+
+        # A former owner can no longer build. Only release the previously bound attempt.
+        with self.repository.transaction(actor_id=actor_id, patient_id=patient_id, authorize=False) as repo:
+            capture = repo.session.get(CollectionSession, automatic_lease.capture_id)
+            if capture is None or (capture.clinician_id, capture.patient_id) != (actor_id, patient_id):
+                raise SnapshotError('automatic_job_expired')
+            job = require_lease(repo.session, automatic_lease)
+            self._retire_job_attempt(repo, actor_id, patient_id, job)
+
+    def _ensure(self, actor_id, patient_id, session_id, *, automatic_lease=None):
+        from services.capture_snapshot_jobs import defer_if_exporting, require_lease
+
         _scope(actor_id, patient_id)
         if not isinstance(session_id, str):
             raise SnapshotError("invalid_request")
         trace_id, error, result = str(uuid4()), None, None
         with self.repository.transaction(actor_id=actor_id, patient_id=patient_id) as repo:
+            job = None
+            if automatic_lease is not None:
+                job = require_lease(repo.session, automatic_lease)
+                defer_if_exporting(repo.session, patient_id)
+                self._retire_job_attempt(repo, actor_id, patient_id, job)
             resolved, error = self._refresh(repo, actor_id=actor_id, patient_id=patient_id,
                                             session_id=session_id, trace_id=trace_id, building=True)
             if error is None:
@@ -191,6 +218,8 @@ class AnalysisSnapshotService:
                                     now=self.clock(), details={"attempt_id": attempt.id})
                     else:
                         attempt_id, revision = attempt.id, resolved.revision
+                        if job is not None:
+                            job.build_attempt_id = attempt_id
         if error is not None:
             raise error
         if result is not None:
@@ -202,16 +231,26 @@ class AnalysisSnapshotService:
             raise SnapshotError("snapshot_unavailable", trace_id=trace_id) from None
         try:
             with self.repository.transaction(actor_id=actor_id, patient_id=patient_id) as repo:
-                current, refresh_error = self._refresh(repo, actor_id=actor_id, patient_id=patient_id,
-                                                       session_id=session_id, trace_id=trace_id, building=True)
-                if refresh_error or self._identity(current) != identity:
-                    error = SnapshotError("session_superseded", trace_id=trace_id)
-                    self._finish_failed(repo, actor_id, patient_id, attempt_id, trace_id, "session_superseded")
-                else:
-                    row = repo.publish(product, identity, self.versions, actor_id=actor_id,
-                                       attempt_id=attempt_id, trace_id=trace_id, now=self.clock())
-                    result = EnsureSnapshotResult(UUID(row.id), True, repo.full_dto(row))
+                if automatic_lease is not None:
+                    require_lease(repo.session, automatic_lease)
+                    try:
+                        defer_if_exporting(repo.session, patient_id)
+                    except SnapshotError as exc:
+                        error = exc
+                        self._finish_failed(repo, actor_id, patient_id, attempt_id, trace_id, exc.code)
+                if error is None:
+                    current, refresh_error = self._refresh(repo, actor_id=actor_id, patient_id=patient_id,
+                                                           session_id=session_id, trace_id=trace_id, building=True)
+                    if refresh_error or self._identity(current) != identity:
+                        error = SnapshotError("session_superseded", trace_id=trace_id)
+                        self._finish_failed(repo, actor_id, patient_id, attempt_id, trace_id, "session_superseded")
+                    else:
+                        row = repo.publish(product, identity, self.versions, actor_id=actor_id,
+                                           attempt_id=attempt_id, trace_id=trace_id, now=self.clock())
+                        result = EnsureSnapshotResult(UUID(row.id), True, repo.full_dto(row))
         except Exception as exc:
+            if isinstance(exc, SnapshotError) and exc.code == 'automatic_job_expired':
+                raise
             self._fail_attempt(actor_id, patient_id, attempt_id, trace_id, "publication_failed")
             if isinstance(exc, SnapshotError) and exc.code in {"forbidden", "patient_not_found"}:
                 raise

@@ -162,6 +162,20 @@ class CollectionSession(db.Model):
                       {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4'})
 
 
+class CaptureSnapshotJob(db.Model):
+    __tablename__ = 'capture_snapshot_job'
+    capture_id = db.Column(_identity(36), db.ForeignKey('collection_sessions.capture_id', ondelete='CASCADE'),
+                           primary_key=True)
+    state = db.Column(_identity(16), nullable=False)
+    available_at = db.Column(_utc_time, nullable=False)
+    lease_token = db.Column(_identity(36))
+    build_attempt_id = db.Column(_identity(36))
+    failures = db.Column(db.Integer, nullable=False, default=0)
+    error_code = db.Column(_identity(64))
+    __table_args__ = (db.Index('ix_capture_snapshot_job_due', 'state', 'available_at', 'capture_id'),
+                      {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4'})
+
+
 class CollectionInsoleFrame(db.Model):
     __tablename__ = 'collection_insole_frames'
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)

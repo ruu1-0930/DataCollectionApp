@@ -1,0 +1,11 @@
+[Unit]
+Description=Build deterministic snapshots for verified walking captures
+After=network.target lanya.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/lanya/back
+# The worker only uses local database services and does not register HTTP management routes.
+Environment=SARCOGAIT_DATA_MANAGEMENT_ENABLED=false
+ExecStart=/opt/lanya/back/venv/bin/flask --app app run-capture-snapshots --limit 4
+TimeoutStartSec=20min

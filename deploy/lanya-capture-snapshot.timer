@@ -1,0 +1,10 @@
+[Unit]
+Description=Process due verified walking snapshot jobs
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
