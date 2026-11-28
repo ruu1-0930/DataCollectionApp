@@ -4,7 +4,7 @@ from uuid import uuid4
 import pytest
 
 from api.data_export import data_export_bp
-from models.models import Clinician, Patient
+from models.models import Clinician, DeviceRawData, Patient
 
 
 BASE = '/v2/data-exports/batches'
@@ -87,6 +87,59 @@ def test_batch_requires_all_members_and_only_failed_children_reopen(client, admi
     assert prior.status_code == 409
     finish_member(client, restarted, two, headers)
     assert post_ok(client, path + '/finish', headers, {'attempt':2, 'state':'ready'})['state'] == 'ready'
+
+
+@pytest.mark.parametrize('mutation', ['profile', 'late_legacy_frame'])
+def test_changed_batch_member_requires_fresh_scope_instead_of_retry(client, admin_scope, admin_data, db, mutation):
+    headers = admin_scope['admin']['headers']
+    patient_id = admin_data['patient_id']
+    request = selection([patient_id, admin_data['other_patient_id']])
+    batch = post_ok(client, BASE, headers, request)
+    path = f'{BASE}/{batch["batch_id"]}'
+    member = next(item for item in batch['members'] if item['patient_id'] == patient_id)
+    child_path = f'/v2/data-exports/{member["export_id"]}'
+    old = post_ok(client, child_path + '/validate', headers, {})['inventory']
+    assert post_ok(client, child_path + '/validate', headers, {})['inventory'] == old
+
+    if mutation == 'profile':
+        db.session.get(Patient, patient_id).age = 88
+    else:
+        frame = db.session.get(DeviceRawData, admin_data['raw_ids'][0])
+        fields = {column.key: getattr(frame, column.key) for column in DeviceRawData.__table__.columns
+                  if column.key != 'id'}
+        db.session.add(DeviceRawData(**fields))
+    db.session.commit()
+
+    changed = {'error': {'code': 'export_scope_changed'}}
+    response = client.post(child_path + '/validate', headers=headers, json={})
+    assert response.status_code == 409 and response.get_json() == changed
+    member_path = f'{path}/members/{member["export_id"]}/finish'
+    response = client.post(member_path, headers=headers, json={'attempt': 1, 'state': 'ready', 'error_code': None})
+    assert response.status_code == 409 and response.get_json() == changed
+    finish_member(client, batch, member, headers, 'export_scope_changed')
+    failed = post_ok(client, path + '/finish', headers, {'attempt': 1, 'state': 'failed'})
+    assert {item['patient_id']: item['error_code'] for item in failed['members']} == {
+        patient_id: 'export_scope_changed', admin_data['other_patient_id']: 'batch_build_interrupted',
+    }
+
+    response = client.post(path + '/retry', headers=headers, json={'attempt': 1})
+    assert response.status_code == 409 and response.get_json() == changed
+    assert client.get(path, headers=headers).get_json() == failed
+    assert post_ok(client, BASE, headers, request) == failed
+
+    fresh = post_ok(client, BASE, headers, selection(request['patient_ids']))
+    fresh_member = next(item for item in fresh['members'] if item['patient_id'] == patient_id)
+    refreshed = client.get(f'/v2/data-exports/{fresh_member["export_id"]}', headers=headers).get_json()['inventory']
+    if mutation == 'profile':
+        assert old['profile_hash'] != refreshed['profile_hash'] and old['records'] == refreshed['records']
+    else:
+        assert old['profile_hash'] == refreshed['profile_hash'] and old['records'] != refreshed['records']
+    for item in fresh['members']:
+        finish_member(client, fresh, item, headers)
+    fresh_path = f'{BASE}/{fresh["batch_id"]}'
+    assert post_ok(client, fresh_path + '/finish', headers, {'attempt': 1, 'state': 'ready'})['state'] == 'ready'
+    grant = post_ok(client, fresh_path + '/download-grants', headers, {})['grant']
+    assert post_ok(client, fresh_path + '/redeem', {}, {'grant': grant})['patient_ids'] == sorted(request['patient_ids'])
 
 
 def test_ready_member_can_rebuild_missing_local_artifact_under_same_retry_lease(client, admin_scope, admin_data):
