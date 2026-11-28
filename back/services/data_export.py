@@ -50,6 +50,40 @@ class ExportGrant(db.Model):
     expires_at = db.Column(db.DateTime, nullable=False)
 
 
+class ExportBatch(db.Model):
+    __tablename__ = 'data_export_batch'
+    id = db.Column(db.String(36), primary_key=True)
+    actor_id = db.Column(db.Integer, nullable=False)
+    request_json = db.Column(db.Text, nullable=False)
+    scope_hash = db.Column(db.String(64), nullable=False)
+    state = db.Column(db.String(16), nullable=False)
+    attempt = db.Column(db.Integer, nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False)
+    lease_until = db.Column(db.DateTime, nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    __table_args__ = (db.Index('ix_export_batch_actor', 'actor_id', 'created_at', 'id'),
+                      db.Index('ix_export_batch_expiry', 'state', 'expires_at'))
+
+
+class ExportBatchMember(db.Model):
+    __tablename__ = 'data_export_batch_member'
+    export_id = db.Column(db.String(36), db.ForeignKey('data_export_inventory.id'), primary_key=True)
+    batch_id = db.Column(db.String(36), db.ForeignKey('data_export_batch.id'), nullable=False)
+    patient_id = db.Column(db.Integer, nullable=False)
+    owner_id = db.Column(db.Integer, nullable=False)
+    record_count = db.Column(db.Integer, nullable=False)
+    error_code = db.Column(db.String(64))
+    __table_args__ = (db.UniqueConstraint('batch_id', 'patient_id', name='uq_export_batch_patient'),
+                      db.Index('ix_export_batch_member_patient', 'patient_id'))
+
+
+class ExportBatchGrant(db.Model):
+    __tablename__ = 'data_export_batch_grant'
+    token_hash = db.Column(db.String(64), primary_key=True)
+    batch_id = db.Column(db.String(36), db.ForeignKey('data_export_batch.id', ondelete='CASCADE'), nullable=False, index=True)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+
+
 @lru_cache(maxsize=1)
 def _request_schema():
     path = Path(__file__).resolve().parents[1] / 'contracts/data_export_v1.schema.json'
@@ -85,8 +119,12 @@ def _patient(session, actor_id, patient_id):
     patient = session.query(Patient).filter_by(id=patient_id).with_for_update().one_or_none()
     if patient is None:
         raise AccessError(404, 'patient_not_found')
+    return _patient_scope(session, actor, patient)
+
+
+def _patient_scope(session, actor, patient):
     require_patient_scope(actor, owner_id=patient.clinician_id, capability='data.manage')
-    assert_clinical_scope(session, patient_id)
+    assert_clinical_scope(session, patient.id)
     return patient, None if actor.role == 'admin' else actor.clinician_id
 
 
@@ -195,6 +233,13 @@ def _dto(row):
                 expires_at=_when(row.expires_at), state=row.state)
 
 
+def _inventory_row(actor_id, patient, selection, inventory, now):
+    return ExportInventory(id=selection['request_id'], actor_id=actor_id, patient_id=patient.id,
+        request_json=encoded(selection).decode(), inventory_json=encoded(inventory).decode(),
+        scope_hash=digest([selection, inventory]), state='building', created_at=now,
+        lease_until=now+timedelta(seconds=600), expires_at=now+timedelta(hours=24))
+
+
 def create_export_inventory(actor, selection):
     if not _request_schema().is_valid(selection):
         raise AccessError(400, 'invalid_request')
@@ -203,35 +248,53 @@ def create_export_inventory(actor, selection):
         patient, owner = _patient(session, actor.clinician_id, selection['patient_id'])
         now = datetime.utcnow()
         session.query(ExportGrant).filter(ExportGrant.expires_at <= now).delete(synchronize_session=False)
-        session.query(ExportInventory).filter(ExportInventory.expires_at <= now).delete(synchronize_session=False)
+        session.query(ExportInventory).filter(ExportInventory.expires_at <= now,
+            ~ExportInventory.id.in_(session.query(ExportBatchMember.export_id))).delete(synchronize_session=False)
+        if session.get(ExportBatch, selection['request_id']) is not None:
+            raise AccessError(409, 'request_conflict')
         existing = session.get(ExportInventory, selection['request_id'])
         if existing:
+            if session.get(ExportBatchMember, existing.id) is not None:
+                raise AccessError(409, 'batch_member_export')
             if existing.actor_id != actor.clinician_id or json.loads(existing.request_json) != selection:
                 raise AccessError(409, 'request_conflict')
             return _dto(existing)
         inventory = _inspect(session, patient, owner, selection)
-        row = ExportInventory(id=selection['request_id'], actor_id=actor.clinician_id,
-            patient_id=patient.id, request_json=encoded(selection).decode(), inventory_json=encoded(inventory).decode(),
-            scope_hash=digest([selection,inventory]), state='building', created_at=now,
-            lease_until=now+timedelta(seconds=600), expires_at=now+timedelta(hours=24))
+        row = _inventory_row(actor.clinician_id, patient, selection, inventory, now)
         session.add(row)
         return _dto(row)
 
 
 def assert_no_export(session, patient_id):
+    now = datetime.utcnow()
     if session.query(ExportInventory.id).filter(ExportInventory.patient_id == patient_id,
-            ExportInventory.state == 'building', ExportInventory.lease_until > datetime.utcnow()).first():
+            ExportInventory.state == 'building', ExportInventory.lease_until > now).first():
+        raise AccessError(409, 'export_in_progress')
+    if session.query(ExportBatch.id).join(ExportBatchMember).filter(ExportBatchMember.patient_id == patient_id,
+            ExportBatch.state == 'building', ExportBatch.lease_until > now, ExportBatch.expires_at > now).first():
         raise AccessError(409, 'export_in_progress')
 
 
-def _authorized(session, actor_id, export_id):
+def _authorized(session, actor_id, export_id, *, batch_child=True):
     identifier(export_id)
     row = session.get(ExportInventory, export_id)
     if row is None or row.actor_id != actor_id:
         raise AccessError(404, 'export_not_found')
     patient, owner = _patient(session, actor_id, row.patient_id)
-    session.refresh(row, with_for_update=True)
-    if row.expires_at <= datetime.utcnow():
+    row = session.query(ExportInventory).populate_existing().filter_by(id=export_id).with_for_update().one_or_none()
+    if row is None or row.patient_id != patient.id or row.actor_id != actor_id:
+        raise AccessError(404, 'export_not_found')
+    now = datetime.utcnow()
+    member = session.get(ExportBatchMember, export_id)
+    if member is not None:
+        if not batch_child:
+            raise AccessError(409, 'batch_member_export')
+        batch = session.get(ExportBatch, member.batch_id)
+        if batch is None or batch.state == 'revoked' or patient.clinician_id != member.owner_id:
+            raise AccessError(409, 'export_scope_changed')
+        if batch.expires_at <= now:
+            raise AccessError(410, 'export_expired')
+    if row.expires_at <= now:
         raise AccessError(410, 'export_expired')
     return row, patient, owner
 
@@ -258,15 +321,19 @@ def finish_export(actor, export_id, state):
     if state not in ('ready', 'failed'):
         raise AccessError(400, 'invalid_request')
     with write_transaction() as session:
-        row, patient, owner = _authorized(session, actor.clinician_id, export_id)
-        if row.state != 'building' and row.state != state:
-            raise AccessError(409, 'export_inactive')
-        if state == 'ready':
-            if row.lease_until <= datetime.utcnow():
-                raise AccessError(409, 'export_timed_out')
-            _current(session, row, patient, owner)
-        row.state = state
+        row, patient, owner = _authorized(session, actor.clinician_id, export_id, batch_child=False)
+        _finish(session, row, patient, owner, state)
         return _dto(row)
+
+
+def _finish(session, row, patient, owner, state):
+    if row.state != 'building' and row.state != state:
+        raise AccessError(409, 'export_inactive')
+    if state == 'ready':
+        if row.lease_until <= datetime.utcnow():
+            raise AccessError(409, 'export_timed_out')
+        _current(session, row, patient, owner)
+    row.state = state
 
 
 def _rows(session, kind, patient, owner, inventory, record_id, after):
@@ -352,7 +419,7 @@ def read_export_page(actor, export_id, kind, cursor=None, limit=1000, max_bytes=
 
 def issue_grant(actor, export_id):
     with write_transaction() as session:
-        row, patient, owner = _authorized(session, actor.clinician_id, export_id)
+        row, patient, owner = _authorized(session, actor.clinician_id, export_id, batch_child=False)
         if row.state != 'ready':
             raise AccessError(409, 'export_not_ready')
         _current(session,row,patient,owner)
@@ -362,15 +429,20 @@ def issue_grant(actor, export_id):
         return dict(schema_version=1, bundle_id=export_id, grant=grant, expires_at=_when(expires))
 
 
-def redeem_grant(export_id, token):
+def grant_hash(token):
     if not isinstance(token,str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}',token):
         raise AccessError(403,'invalid_download_grant')
+    return sha256(token.encode()).hexdigest()
+
+
+def redeem_grant(export_id, token):
+    token_hash = grant_hash(token)
     with write_transaction() as session:
-        grant = session.get(ExportGrant, sha256(token.encode()).hexdigest())
+        grant = session.get(ExportGrant, token_hash)
         row = session.get(ExportInventory,export_id)
         if not row or not grant or grant.export_id != export_id or grant.expires_at <= datetime.utcnow():
             raise AccessError(403,'invalid_download_grant')
-        row, patient, owner = _authorized(session,row.actor_id,export_id)
+        row, patient, owner = _authorized(session,row.actor_id,export_id,batch_child=False)
         if row.state != 'ready':
             raise AccessError(409,'export_not_ready')
         _current(session,row,patient,owner)

@@ -2,13 +2,14 @@
 
 from flask import Blueprint, g, request
 
-from api.collection import _respond
+from api.collection import _body, _respond
 from services.collection_ingest import CollectionError
 from services.collection_records import (
     FILTER_FIELDS, get_record, get_record_verification, list_record_frames,
     list_record_gps, list_record_radar, list_records,
 )
 from utils import token_required
+from services.workbench_annotations import add_annotation, list_annotations
 
 
 collection_records_bp = Blueprint('collection_records', __name__)
@@ -85,3 +86,18 @@ def gps(patient_id, record_id):
 @token_required('clinical.read')
 def radar(patient_id, record_id):
     return _raw(list_record_radar, patient_id, record_id)
+
+
+@collection_records_bp.get('/v2/patients/<int:patient_id>/annotations')
+@collection_records_bp.get(RECORD + '/annotations')
+@token_required('clinical.read')
+def annotations(patient_id, record_id=None):
+    return _respond(lambda: list_annotations(g.account_context, patient_id, record_id,
+                                             _args({'before'}).get('before')))
+
+
+@collection_records_bp.post('/v2/patients/<int:patient_id>/annotations')
+@collection_records_bp.post(RECORD + '/annotations')
+@token_required('data.manage')
+def create_annotation(patient_id, record_id=None):
+    return _respond(lambda: add_annotation(g.account_context, patient_id, record_id, _body()))

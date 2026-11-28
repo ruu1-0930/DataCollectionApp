@@ -170,9 +170,12 @@ def _inventory(session, actor, scope):
                    {r.id for r in revisions if r.id in affected and set(json.loads(r.ordered_row_ids_canonical)) - raw_ids})
     # Freeze server-owned bundle bindings across all owners and states, including expired
     # packages whose files can still exist. The patient lock also serializes export creation.
-    from services.data_export import ExportInventory
-    export_files = []
-    for bundle in session.query(ExportInventory).filter_by(patient_id=patient.id).order_by(ExportInventory.id):
+    from services.batch_export import purge_bindings
+    from services.data_export import ExportBatchMember, ExportInventory
+    export_files = purge_bindings(session, patient.id)
+    standalone = session.query(ExportInventory).filter(ExportInventory.patient_id == patient.id,
+        ~ExportInventory.id.in_(session.query(ExportBatchMember.export_id)))
+    for bundle in standalone.order_by(ExportInventory.id):
         if whole:
             export_files.append(dict(bundle_id=bundle.id, patient_id=patient.id, scope_hash=bundle.scope_hash))
             continue
@@ -181,6 +184,7 @@ def _inventory(session, actor, scope):
                 or snapshot_ids.intersection(s['id'] for s in frozen['snapshots'])
                 or set(sessions).intersection(frozen['session_ids'])):
             export_files.append(dict(bundle_id=bundle.id, patient_id=patient.id, scope_hash=bundle.scope_hash))
+    export_files.sort(key=lambda item: item['bundle_id'])
     counts = {name: len(values) for name, values in ids.items()}
     counts['export_files'] = len(export_files)
     counts['agent_snapshot_projection'] = session.query(AgentSnapshotProjection).filter(AgentSnapshotProjection.snapshot_id.in_(snapshot_ids)).count()
@@ -328,8 +332,8 @@ def begin_delete(actor, request, token=None, *, client=None):
             stage='fenced', state='running', discard_pending=request['discard_pending'], created_at=datetime.utcnow())
         session.add(operation)
         session.flush()
-        from services.data_export import ExportGrant
-        session.query(ExportGrant).filter(ExportGrant.export_id.in_([ref['bundle_id'] for ref in inventory['export_files']])).delete(synchronize_session=False)
+        from services.batch_export import revoke_grants
+        revoke_grants(session, [ref['bundle_id'] for ref in inventory['export_files']])
         for table, values in inventory['items'].items():
             session.add_all(ManagementItem(operation_id=operation.id, table_name=table, row_id=v) for v in values)
         return _dto(operation)
@@ -404,10 +408,8 @@ DELETE_MODELS = (ClinicalAuditEvent, IntegrationOutbox, SnapshotPublicationClaim
 
 def _purge_backend(session, operation):
     inventory = frozen_inventory(operation)
-    from services.data_export import ExportGrant, ExportInventory
-    export_ids = [ref['bundle_id'] for ref in inventory['export_files']]
-    session.query(ExportGrant).filter(ExportGrant.export_id.in_(export_ids)).delete(synchronize_session=False)
-    session.query(ExportInventory).filter(ExportInventory.id.in_(export_ids)).delete(synchronize_session=False)
+    from services.batch_export import purge_rows
+    purge_rows(session, [ref['bundle_id'] for ref in inventory['export_files']])
     if operation.kind != 'patient':
         for event in session.query(ClinicalAuditEvent).filter(ClinicalAuditEvent.id.in_(inventory['items']['clinical_audit_event'])):
             session.add(ManagementAuditBridge(event_hash=event.event_hash, previous_event_hash=event.previous_event_hash,
@@ -437,6 +439,8 @@ def _purge_backend(session, operation):
             session.query(model).filter(key.in_(values)).delete(synchronize_session=False)
         if session.query(model).filter(key.in_(values)).first() is not None:
             raise ManagementError(409, 'purge_verification_failed')
+    from services.workbench_annotations import purge_annotations
+    purge_annotations(session, operation.patient_id, None if operation.kind == 'patient' else operation.record_id)
 
 
 def continue_delete(actor, operation_id, token, *, client=None):
